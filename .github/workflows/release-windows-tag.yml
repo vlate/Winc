@@ -1,0 +1,106 @@
+name: Release · Windows x64
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+      - "v*.*.*-*"
+      - "20*.*.*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish Windows x64
+    if: github.repository == 'vlate/Winc'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+      TARGET: x86_64-pc-windows-msvc
+      WATCH_TARGET: x86_64-unknown-linux-musl
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/build-setup
+        with:
+          target: ${{ env.TARGET }}
+          source-sha: ${{ github.sha }}
+
+      - name: Validate release tag and configure package version
+        run: |
+          node --input-type=module <<'JS'
+          import { writeFileSync } from "node:fs";
+          import { join } from "node:path";
+          import { msiVersion, version } from "./release/common/config.mjs";
+
+          const currentVersion = version();
+          const releaseTag = process.env.GITHUB_REF_NAME;
+          const expectedTag = `v${currentVersion}`;
+          const dateMatch = /^(\d{4})\.(\d{2})\.(\d{2})$/.exec(releaseTag);
+          const validDateTag = dateMatch
+            && new Date(`${releaseTag.replaceAll(".", "-")}T00:00:00Z`).toISOString().slice(0, 10)
+              === `${dateMatch[1]}-${dateMatch[2]}-${dateMatch[3]}`;
+          if (releaseTag !== expectedTag && !validDateTag) {
+            throw new Error(`Tag ${releaseTag} must match VERSION (${expectedTag}) or use YYYY.MM.DD`);
+          }
+          const config = { version: currentVersion, msiVersion: msiVersion(currentVersion) };
+          writeFileSync(join(process.env.RUNNER_TEMP, "build-config.json"), `${JSON.stringify(config)}\n`);
+          JS
+
+      - name: Compile
+        run: |
+          cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
+          cargo xtask icons "target/$TARGET/release/bundle/icons"
+
+      - name: Compile WSL file watcher
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          rustup target add "$WATCH_TARGET"
+          cargo build --release --locked --target "$WATCH_TARGET" -p winc-watch
+
+      - name: Fetch console host
+        shell: pwsh
+        run: ./release/windows/conpty.ps1 -Destination "target/$env:TARGET/release" -Target $env:TARGET
+
+      - name: Install native packaging tools
+        shell: pwsh
+        run: |
+          choco install nsis --version=3.11 --allow-downgrade --yes --no-progress
+          choco install wixtoolset --version=3.14.1 --allow-downgrade --yes --no-progress
+
+      - name: Package installers
+        run: pwsh -NoProfile -File release/windows/package.ps1 -Phase installers -Target "$TARGET"
+
+      - name: Package portable
+        shell: pwsh
+        run: ./release/windows/package.ps1 -Phase portable -Target $env:TARGET
+
+      - name: Verify Windows packages
+        shell: pwsh
+        run: ./release/windows/verify.ps1 -Target $env:TARGET
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(node release/common/version.mjs)"
+          setup="target/$TARGET/release/bundle/nsis/Winc-$version-windows-x64-setup.exe"
+          portable="target/$TARGET/release/bundle/portable/Winc-$version-windows-x64-portable.zip"
+          [[ -s "$setup" && -s "$portable" ]]
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release $GITHUB_REF_NAME already exists; refusing to replace published assets."
+            exit 1
+          fi
+          args=(--repo "$GITHUB_REPOSITORY" --verify-tag --latest --title "$GITHUB_REF_NAME" --generate-notes)
+          [[ "$version" != *-* ]] || args+=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" "$setup" "$portable" "${args[@]}"
